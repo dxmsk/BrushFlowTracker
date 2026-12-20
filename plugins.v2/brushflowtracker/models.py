@@ -132,6 +132,14 @@ class SettingsPayload(BaseModel):
     dead_seed_wait_minutes: int = Field(default=30, ge=1, le=10080)
     dead_seed_min_seeders: int = Field(default=1, ge=0, le=1000)
     dead_seed_delete_files: bool = True
+    # 追新加速：新任务强制开始（跳过 qB 排队）并立即向 tracker 汇报。
+    fast_start: bool = True
+    # 新任务在该时间窗口内仍无做种/无速度时，每次免费期检查都重新汇报；0 关闭。
+    reannounce_window_minutes: int = Field(default=10, ge=0, le=120)
+    # 同时抓取的 RSS 数量；所有站点并行抓取，追新延迟取决于最慢的一个而非总和。
+    rss_parallel: int = Field(default=4, ge=1, le=16)
+    # 发布后等待更优版本的分钟数；0 表示命中即下载（最快）。
+    best_version_wait_minutes: int = Field(default=0, ge=0, le=240)
     rss_interval_minutes: int = Field(default=10, ge=1, le=10080)
     free_monitor_interval_minutes: int = Field(default=2, ge=1, le=1440)
     cleanup_interval_minutes: int = Field(default=30, ge=1, le=10080)

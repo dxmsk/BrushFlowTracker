@@ -401,3 +401,35 @@ def test_subtitle_is_normalized_into_description_for_keyword_matching():
         "enclosure": "https://tracker.example/27.torrent",
     })
     assert core.match_rule(item, {"whitelist_keywords": ["听见太稳健"]}) == (True, "命中")
+
+
+def test_explicit_numeric_resolution_beats_uhd_marketing_word():
+    assert core.detect_resolution("Movie.2024.UHD.BluRay.1080p.x264")[0] == "1080P"
+    assert core.detect_resolution("Movie.2024.UHD.BluRay.x265")[0] == "4K"
+    assert core.detect_resolution("Show.S01E01.3840x2160.WEB-DL")[0] == "4K"
+
+
+def test_quality_rank_orders_releases_precisely():
+    ordered = [
+        "M.2024.2160p.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos",
+        "M.2024.2160p.WEB-DL.H265.DV.DDP5.1.Atmos",
+        "M.2024.2160p.WEB-DL.H265.HDR10.DDP5.1",
+        "M.2024.2160p.WEB-DL.H265.HDR.AAC",
+        "M.2024.2160p.WEB-DL.H265.AAC",
+        "M.2024.2160p.WEB-DL.H265.AI.Upscale.AAC",
+        "M.2024.1080p.WEB-DL.H265.DDP5.1",
+        "M.2024.1080p.HDCAM.x264",
+    ]
+    scores = [core.quality_rank(title) for title in ordered]
+    assert scores == sorted(scores, reverse=True)
+    assert len(set(scores)) == len(scores)
+
+
+def test_underscore_separated_titles_are_scored():
+    assert core.quality_rank("Show_S01E01_2160p_WEB-DL_H265_HDR") == core.quality_rank("Show.S01E01.2160p.WEB-DL.H265.HDR")
+
+
+def test_unknown_seed_count_does_not_lose_to_seeded_lower_quality():
+    new_4k = core.normalize_item({"title": "Show S01E01 2160p WEB-DL", "enclosure": "u1"})
+    seeded_1080 = core.normalize_item({"title": "Show S01E01 1080p WEB-DL", "enclosure": "u2", "seeders": 9})
+    assert core.choose_highest([seeded_1080, new_4k]) == [new_4k]

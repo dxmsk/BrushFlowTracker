@@ -392,7 +392,7 @@ def test_flush_keeps_hdr_when_same_site_episode_has_two_4k_releases(plugin_modul
     assert [row["content"] for row in downloader.added] == ["https://a.example/hdr"]
 
 
-def test_adding_upgrade_removes_inferior_managed_task_and_files(plugin_module):
+def test_adding_upgrade_pauses_inferior_then_deletes_after_replacement_completes(plugin_module):
     plugin = plugin_module.BrushFlowTracker()
     plugin.init_plugin({})
     now = datetime(2026, 8, 9, 8, 0, tzinfo=timezone.utc)
@@ -411,14 +411,21 @@ def test_adding_upgrade_removes_inferior_managed_task_and_files(plugin_module):
     }
 
     class ReplacementDownloader:
+        """Mimics MoviePilot's built-in qB: stop_torrents/start_torrents."""
+
         def __init__(self):
             self.deleted = []
+            self.stopped = []
 
         def get_torrents(self):
             return [{"hash": "LOW", "name": low["title"], "progress": 0.5, "amount_left": 100}], False
 
         def add_torrent(self, **_kwargs):
             return True, ["HIGH"]
+
+        def stop_torrents(self, ids):
+            self.stopped.append(ids)
+            return True
 
         def delete_torrents(self, ids, delete_file=False):
             self.deleted.append((ids, delete_file))
@@ -434,9 +441,78 @@ def test_adding_upgrade_removes_inferior_managed_task_and_files(plugin_module):
     )
 
     assert result is True
+    assert downloader.stopped == [["low"]]
+    assert downloader.deleted == []
+    assert "low" in plugin._state["managed"]
+    assert plugin._state["managed"]["high"]["replacement_for"] == ["low"]
+
+    torrents = [
+        {"hash": "LOW", "name": low["title"], "progress": 0.5, "amount_left": 100},
+        {"hash": "HIGH", "name": high["title"], "progress": 0.6, "amount_left": 100},
+    ]
+    assert plugin._finalize_replacements(service, torrents) == 0
+    torrents[1].update({"progress": 1.0, "amount_left": 0})
+    assert plugin._finalize_replacements(service, torrents) == 1
     assert downloader.deleted == [(["low"], True)]
     assert "low" not in plugin._state["managed"]
-    assert "high" in plugin._state["managed"]
+    assert "replacement_for" not in plugin._state["managed"]["high"]
+
+
+def test_replacement_deletion_failure_is_retried(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({})
+    plugin._state["managed"] = {
+        "old": {"site_id": "a", "title": "Show S01E01 1080p"},
+        "new": {"site_id": "a", "title": "Show S01E01 2160p", "replacement_for": ["old"]},
+    }
+
+    class FlakyDownloader:
+        def __init__(self):
+            self.attempts = 0
+
+        def delete_torrents(self, ids, delete_file=False):
+            self.attempts += 1
+            return self.attempts > 1
+
+    service = type("Service", (), {"instance": FlakyDownloader()})()
+    torrents = [
+        {"hash": "OLD", "progress": 0.2, "amount_left": 10},
+        {"hash": "NEW", "progress": 1.0, "amount_left": 0},
+    ]
+    assert plugin._finalize_replacements(service, torrents) == 0
+    assert plugin._state["managed"]["new"]["replacement_for"] == ["old"]
+    assert plugin._finalize_replacements(service, torrents) == 1
+    assert "old" not in plugin._state["managed"]
+
+
+def test_missing_replacement_resumes_paused_old_version(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({})
+    plugin._state["managed"] = {
+        "old": {"site_id": "a", "title": "Show S01E01 1080p"},
+        "new": {"site_id": "a", "title": "Show S01E01 2160p", "replacement_for": ["old"]},
+    }
+
+    class BuiltinQB:
+        def __init__(self):
+            self.started = []
+            self.deleted = []
+
+        def start_torrents(self, ids):
+            self.started.append(ids)
+            return True
+
+        def delete_torrents(self, ids, delete_file=False):
+            self.deleted.append(ids)
+            return True
+
+    downloader = BuiltinQB()
+    service = type("Service", (), {"instance": downloader})()
+    torrents = [{"hash": "OLD", "progress": 0.2, "amount_left": 10, "state": "stoppedDL"}]
+    assert plugin._finalize_replacements(service, torrents) == 0
+    assert downloader.started == [["old"]]
+    assert downloader.deleted == []
+    assert "replacement_for" not in plugin._state["managed"]["new"]
 
 
 def test_adding_upgrade_keeps_completed_inferior_task_and_files(plugin_module):
@@ -542,12 +618,12 @@ def test_delayed_qb_hash_does_not_mistake_old_same_tag_task_for_new_upgrade(
 
     assert plugin._state["pending_managed"] == []
     assert "new" in plugin._state["managed"]
-    assert "old" not in plugin._state["managed"]
-    assert downloader.deleted == [(["old"], True)]
-    assert [row["hash"] for row in torrents] == ["NEW"]
+    assert "old" in plugin._state["managed"]
+    assert plugin._state["managed"]["new"]["replacement_for"] == ["old"]
+    assert downloader.deleted == []
 
 
-def test_delayed_upgrade_retries_inferior_task_deletion(plugin_module):
+def test_delayed_upgrade_ignores_inferior_task_already_gone_from_qb(plugin_module):
     plugin = plugin_module.BrushFlowTracker()
     plugin.init_plugin({})
     plugin._state["managed"]["old"] = {"site_id": "a", "title": "Show S01 2160p"}
@@ -556,26 +632,17 @@ def test_delayed_upgrade_retries_inferior_task_deletion(plugin_module):
         "existing_hashes": ["old"], "replace_hashes": ["old"],
     }]
 
-    class RetryDownloader:
-        def __init__(self):
-            self.attempts = 0
-
+    class NoopDownloader:
         def delete_torrents(self, ids, delete_file=False):
-            self.attempts += 1
-            return self.attempts > 1
+            raise AssertionError("must not delete")
 
-    downloader = RetryDownloader()
-    service = type("SimpleService", (), {"instance": downloader})()
+    service = type("SimpleService", (), {"instance": NoopDownloader()})()
     torrents = [{"hash": "NEW", "name": "Show S01 2160p DV", "tags": "Task A"}]
 
     plugin._reconcile_pending_managed(service, torrents)
-    assert len(plugin._state["pending_managed"]) == 1
-    assert "old" in plugin._state["managed"]
-
-    plugin._reconcile_pending_managed(service, torrents)
     assert plugin._state["pending_managed"] == []
-    assert "old" not in plugin._state["managed"]
     assert "new" in plugin._state["managed"]
+    assert "replacement_for" not in plugin._state["managed"]["new"]
 
 
 def test_existing_duplicates_keep_best_quality_then_largest_size(plugin_module):
@@ -597,9 +664,14 @@ def test_existing_duplicates_keep_best_quality_then_largest_size(plugin_module):
     class ExistingDownloader:
         def __init__(self):
             self.deleted = []
+            self.paused = []
 
         def get_torrents(self):
             return torrents, False
+
+        def pause_torrents(self, ids):
+            self.paused.extend(ids)
+            return True
 
         def delete_torrents(self, ids, delete_file=False):
             self.deleted.extend(ids)
@@ -609,7 +681,14 @@ def test_existing_duplicates_keep_best_quality_then_largest_size(plugin_module):
     downloader = ExistingDownloader()
     service = type("SimpleService", (), {"instance": downloader})()
 
-    assert plugin._deduplicate_managed_torrents(service, "a") == 2
+    # 没有任何完整副本时只暂停较差版本，由最佳版本完成后再清理。
+    assert plugin._deduplicate_managed_torrents(service, "a") == 0
+    assert downloader.deleted == []
+    assert set(downloader.paused) == {"sdr", "hdr-small"}
+    assert set(plugin._state["managed"]["hdr-large"]["replacement_for"]) == {"sdr", "hdr-small"}
+
+    torrents[2].update({"progress": 1.0, "amount_left": 0})
+    assert plugin._finalize_replacements(service, torrents) == 2
     assert set(downloader.deleted) == {"sdr", "hdr-small"}
     assert set(plugin._state["managed"]) == {"hdr-large"}
 
@@ -690,10 +769,33 @@ def test_dead_seed_monitor_deletes_stalled_task_and_releases_dedup(plugin_module
         "hash": "dead", "name": title, "progress": 0.1, "amount_left": 100,
         "dlspeed": 0, "num_seeds": 0, "num_complete": 0,
     }]
+    # 没有完整副本也没有备用版本：保护最后一个任务。
+    assert plugin._monitor_dead_seeds(service, torrents, "a") == 0
+    assert adapter.deleted == []
+
+    # 已有完整副本：死种可以删除并释放去重记录。
+    plugin._state["managed"]["dead"]["media_key"] = item["media_key"]
+    plugin._state["managed"]["copy"] = {"site_id": "a", "title": title, "media_key": item["media_key"]}
+    torrents.append({"hash": "copy", "name": title, "progress": 1.0, "amount_left": 0})
     assert plugin._monitor_dead_seeds(service, torrents, "a") == 1
     assert adapter.deleted == [(["dead"], True)]
     assert "dead" not in plugin._state["managed"]
     assert item["media_key"] not in plugin._state["dedup_records"]
+
+
+def test_dead_seed_monitor_ignores_paused_tasks(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"dead_seed_wait_minutes": 1})
+    now = datetime.now(timezone.utc)
+    plugin._state["managed"]["p"] = {"site_id": "a", "title": "Example S01E01 1080p"}
+    plugin._state["dead_seed_watch"]["p"] = {"since": (now - timedelta(hours=2)).isoformat()}
+    service = type("Service", (), {"instance": type("I", (), {"delete_torrents": lambda *_a, **_k: True})()})()
+    torrents = [{
+        "hash": "p", "name": "Example S01E01 1080p", "progress": 0.1, "amount_left": 100,
+        "dlspeed": 0, "num_seeds": 0, "state": "pausedDL",
+    }]
+    assert plugin._monitor_dead_seeds(service, torrents) == 0
+    assert "p" not in plugin._state["dead_seed_watch"]
 
 
 def test_dead_seed_uses_persisted_fallback_after_publish_window_expires(plugin_module):
@@ -747,6 +849,7 @@ def test_dead_seed_uses_persisted_fallback_after_publish_window_expires(plugin_m
     }]
     assert plugin._monitor_dead_seeds(service, torrents) == 1
     assert [row["content"] for row in adapter.added] == [fallback["enclosure"]]
+    assert adapter.deleted == [(["dead"], True)]
     assert "live" in plugin._state["managed"]
     assert plugin._state["dedup_records"][dead["media_key"]]["title"] == fallback["title"]
 
@@ -929,3 +1032,143 @@ def test_active_job_is_still_skipped_before_lease_timeout(plugin_module):
     assert next_token is None
     assert elapsed >= 0
     plugin._finish_job("free_monitor", token)
+
+
+def test_flush_reuses_one_qb_snapshot_for_all_adds(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"highest_resolution_dedup": False})
+    now = datetime.now(timezone.utc)
+
+    class CountingDownloader:
+        def __init__(self):
+            self.calls = 0
+            self.added = 0
+
+        def get_torrents(self):
+            self.calls += 1
+            return [], False
+
+        def add_torrent(self, **_kwargs):
+            self.added += 1
+            return True, [f"H{self.added}"]
+
+    downloader = CountingDownloader()
+    service = type("Service", (), {"instance": downloader})()
+    site, rule = {"id": "a", "name": "A"}, {"id": "r", "name": "Task"}
+    plugin._pending_candidates = [
+        {
+            "site": site, "rule": rule, "now": now, "url_key": f"k{index}",
+            "item": plugin_module.normalize_item(
+                {"title": f"Show S01E0{index} 1080p", "enclosure": f"https://x/{index}"}, now
+            ),
+        }
+        for index in range(1, 4)
+    ]
+    result = plugin._flush_pending_candidates(service)
+    assert result["added"] == 3
+    assert downloader.calls == 1
+    assert set(plugin._state["managed"]) == {"h1", "h2", "h3"}
+
+
+def test_rss_feeds_are_fetched_in_parallel(plugin_module, monkeypatch):
+    import threading as _threading
+    import time as _time
+
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({
+        "rss_parallel": 4,
+        "sites": [{
+            "id": "a", "name": "A",
+            "rss_rules": [{"id": f"r{i}", "name": f"T{i}", "url": f"https://a.example/rss{i}"} for i in range(4)],
+        }],
+    })
+    active = {"now": 0, "peak": 0}
+    lock = _threading.Lock()
+
+    class SlowFeed:
+        def parse(self, **_kwargs):
+            with lock:
+                active["now"] += 1
+                active["peak"] = max(active["peak"], active["now"])
+            _time.sleep(0.2)
+            with lock:
+                active["now"] -= 1
+            return []
+
+    monkeypatch.setattr(plugin_module, "RssHelper", SlowFeed)
+    service = type("Service", (), {"instance": FakeDownloader()})()
+    monkeypatch.setattr(plugin, "_qb_service", lambda *_args, **_kwargs: (service, None))
+    started = _time.monotonic()
+    result = plugin.run_rss()
+    assert "error" not in result
+    assert active["peak"] == 4
+    assert _time.monotonic() - started < 0.6
+
+
+def test_new_torrent_is_force_started_and_reannounced(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({})
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def torrents_set_force_start(self, enable, torrent_hashes):
+            self.calls.append(("force", enable, torrent_hashes))
+
+        def torrents_reannounce(self, torrent_hashes):
+            self.calls.append(("reannounce", torrent_hashes))
+
+    downloader = FakeDownloader()
+    downloader.qbc = Client()
+    service = type("Service", (), {"instance": downloader})()
+    item = plugin_module.normalize_item({"title": "Show S01E01 2160p", "enclosure": "https://x/1"})
+    assert plugin._add_item({"id": "a", "name": "A"}, {"id": "r", "name": "T"}, item, service)
+    assert downloader.qbc.calls == [("force", True, ["abc123"]), ("reannounce", ["abc123"])]
+
+
+def test_stalled_new_torrent_is_reannounced_within_window(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"reannounce_window_minutes": 10})
+    now = datetime.now().astimezone()
+    plugin._state["managed"] = {
+        "new": {"site_id": "a", "title": "N", "added_at": (now - timedelta(minutes=2)).isoformat()},
+        "old": {"site_id": "a", "title": "O", "added_at": (now - timedelta(hours=1)).isoformat()},
+        "fast": {"site_id": "a", "title": "F", "added_at": now.isoformat()},
+    }
+
+    class Client:
+        def __init__(self):
+            self.hashes = []
+
+        def torrents_reannounce(self, torrent_hashes):
+            self.hashes.extend(torrent_hashes)
+
+    instance = type("I", (), {})()
+    instance.client = Client()
+    service = type("Service", (), {"instance": instance})()
+    torrents = [
+        {"hash": "new", "progress": 0, "amount_left": 1, "dlspeed": 0, "num_seeds": 0, "state": "stalledDL"},
+        {"hash": "old", "progress": 0, "amount_left": 1, "dlspeed": 0, "num_seeds": 0, "state": "stalledDL"},
+        {"hash": "fast", "progress": 0.1, "amount_left": 1, "dlspeed": 9000, "num_seeds": 5, "state": "downloading"},
+    ]
+    assert plugin._reannounce_new_torrents(service, torrents) == 1
+    assert instance.client.hashes == ["new"]
+
+
+def test_best_version_wait_defers_fresh_release_but_respects_age_window(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"best_version_wait_minutes": 10, "rss_interval_minutes": 5})
+    now = datetime.now().astimezone()
+    item = plugin_module.normalize_item({
+        "title": "Show S01E01 1080p", "enclosure": "https://x/1", "pubdate": now - timedelta(minutes=3),
+    }, now)
+    site = {"id": "a", "name": "A"}
+    record = {"site": site, "rule": {"id": "r", "name": "T"}, "item": item, "now": now}
+    assert plugin._should_wait_for_better(record) is True
+    # 规则只接受 6 分钟内的种子：下一轮就会超出范围，必须立即下载。
+    record["rule"] = {"id": "r", "name": "T", "publish_age_to_value": 6, "publish_age_to_unit": "minutes"}
+    assert plugin._should_wait_for_better(record) is False
+    record["rule"] = {"id": "r", "name": "T"}
+    record["item"] = {**item, "pubdate": now - timedelta(minutes=11)}
+    assert plugin._should_wait_for_better(record) is False

@@ -1,5 +1,5 @@
 import { importShared } from './__federation_fn_import-JrT3xvdd.js';
-import { W as Workbench } from './Workbench-BvUw_k3A.js';
+import { W as Workbench } from './Workbench-B8zQdWEN.js';
 
 const {openBlock:_openBlock,createBlock:_createBlock} = await importShared('vue');
 

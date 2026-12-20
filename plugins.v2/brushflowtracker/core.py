@@ -23,14 +23,18 @@ RESOLUTION_RANK = {
     "8k": 6,
 }
 
+# 明确的数字分辨率优先于 4K/UHD 等宣传词：
+# 例如 "UHD.BluRay.1080p" 实际是 1080p，不能因 UHD 被判为 4K。
 RESOLUTION_PATTERNS = (
-    ("8K", re.compile(r"(?<!\d)(?:8K|4320P)(?!\d)", re.I)),
-    ("4K", re.compile(r"(?<!\d)(?:4K|UHD|2160[PI])(?!\d)", re.I)),
-    ("1080P", re.compile(r"(?<!\d)1080P(?!\d)", re.I)),
+    ("8K", re.compile(r"(?<!\d)(?:4320[PI]|7680\s*[X×*]\s*4320)(?!\d)", re.I)),
+    ("4K", re.compile(r"(?<!\d)(?:2160[PI]|3840\s*[X×*]\s*2160|4096\s*[X×*]\s*2160)(?!\d)", re.I)),
+    ("1080P", re.compile(r"(?<!\d)(?:1080P|1920\s*[X×*]\s*1080)(?!\d)", re.I)),
     ("1080I", re.compile(r"(?<!\d)1080I(?!\d)", re.I)),
-    ("720P", re.compile(r"(?<!\d)720P(?!\d)", re.I)),
-    ("576P", re.compile(r"(?<!\d)576P(?!\d)", re.I)),
-    ("480P", re.compile(r"(?<!\d)480P(?!\d)", re.I)),
+    ("720P", re.compile(r"(?<!\d)(?:720P|1280\s*[X×*]\s*720)(?!\d)", re.I)),
+    ("576P", re.compile(r"(?<!\d)576[PI](?!\d)", re.I)),
+    ("480P", re.compile(r"(?<!\d)480[PI](?!\d)", re.I)),
+    ("8K", re.compile(r"(?<![A-Z0-9])8K(?![A-Z0-9])", re.I)),
+    ("4K", re.compile(r"(?<![A-Z0-9])(?:4K|UHD)(?![A-Z0-9])", re.I)),
 )
 
 FREE_MARKER = re.compile(r"(?:免费|免費|free(?:\s*leech|\s*download)?)(?![a-z])", re.I)
@@ -190,18 +194,37 @@ def media_key(title: str, context: str = "", subtitle: str = "") -> str:
 
 
 def quality_rank(title: str, resolution_rank: Optional[int] = None) -> int:
-    """Return a quality score with resolution as the strongest signal."""
+    """Return a quality score with resolution as the strongest signal.
+
+    权重层级（高位永远压过低位）：
+    分辨率 1,000,000 > 低质量惩罚 > 动态范围 10,000 级 > 片源 1,000 级 >
+    编码/位深/帧率/高码率 100 级 > 音轨 10 级；仍相同时再按体积（码率）择优。
+    """
     text = unicodedata.normalize("NFKC", title or "").upper()
+    # 下划线属于 \w，会让 \b 失效；统一替换为空格。
+    text = text.replace("_", " ")
     rank = int(resolution_rank if resolution_rank is not None else detect_resolution(text)[1])
     score = rank * 1_000_000
 
-    if re.search(r"\b(?:DOLBY\s*VISION|DOVI|DV)\b", text):
+    has_source = bool(re.search(r"\b(?:REMUX|BLU-?RAY|BDRIP|BD|WEB-?DL|WEB|WEBRIP|HDTV|UHDTV|DVD(?:RIP)?)\b", text))
+    # 枪版/抢先版：即使标称 1080p 也远差于正规片源，扣掉接近一个分辨率级别。
+    if not has_source and re.search(r"\b(?:HD)?CAM(?:RIP)?\b|\b(?:HD)?TS\b|\bTELESYNC\b|\b(?:HD)?TC\b|\bTELECINE\b|枪版|抢先版", text):
+        score -= 900_000
+    # AI 放大/补帧的 4K 不如原生 4K，但仍优于原生 1080p。
+    if re.search(r"\bUPSCALE[DS]?\b|\bAI[\s.-]?(?:UPSCALE|ENHANCED?)\b|AI修复|AI增强|AI超分|超分辨率", text):
+        score -= 600_000
+
+    if re.search(r"\b(?:DOLBY\s*VISION|DOVI|DV)\b|杜比视界", text):
         score += 40_000
+        if re.search(r"\bHDR10\+|\bHDR10PLUS\b", text):
+            score += 2_000
+        elif re.search(r"\bHDR(?:10)?\b", text):
+            score += 1_000  # DV + HDR10 双层，兼容非 DV 设备
     elif re.search(r"\bHDR10\+|\bHDR10PLUS\b", text):
         score += 30_000
     elif re.search(r"\bHDR10\b", text):
         score += 20_000
-    elif re.search(r"\bHDR\b", text):
+    elif re.search(r"\b(?:HDR|HLG|EDR)\b|臻彩|高动态", text):
         score += 15_000
 
     if re.search(r"\bREMUX\b", text):
@@ -212,26 +235,40 @@ def quality_rank(title: str, resolution_rank: Optional[int] = None) -> int:
         score += 3_000
     elif re.search(r"\bWEBRIP\b", text):
         score += 2_000
-    elif re.search(r"\bHDTV\b", text):
+    elif re.search(r"\b(?:UHD)?TV\b|\bHDTV\b", text):
         score += 1_000
 
-    if re.search(r"\bAV1\b", text):
+    if re.search(r"\b(?:VVC|H\.?266|X266)\b", text):
+        score += 950
+    elif re.search(r"\bAV1\b", text):
         score += 900
     elif re.search(r"\b(?:X265|H265|H\.265|HEVC)\b", text):
         score += 800
     elif re.search(r"\b(?:X264|H264|H\.264|AVC)\b", text):
         score += 600
-    if re.search(r"\b(?:10\s*BIT|10BIT)\b", text):
+    if re.search(r"\b(?:10|12)\s*BIT\b", text):
         score += 200
+    if re.search(r"\b(?:HFR|(?:50|60|120)\s*FPS)\b|高帧率|60帧", text):
+        score += 150
+    if re.search(r"\b(?:HQ|HIGH\s*BITRATE)\b|高码率?|高码版", text):
+        score += 100
 
     if re.search(r"\bTRUEHD\b.*\bATMOS\b|\bATMOS\b.*\bTRUEHD\b", text):
+        score += 95
+    elif re.search(r"\bDTS[-\s]?X\b", text):
         score += 90
-    elif re.search(r"\bDTS-?HD\b", text):
+    elif re.search(r"\bTRUEHD\b|\b(?:L?PCM|FLAC)\b", text):
+        score += 85
+    elif re.search(r"\bDTS-?HD(?:[\s.-]?MA)?\b", text):
         score += 80
-    elif re.search(r"\b(?:DDP(?:\d(?:\.\d)?)?|E-?AC-?3)\b", text):
+    elif re.search(r"\bATMOS\b|杜比全景声", text):
+        score += 70
+    elif re.search(r"\b(?:DDP(?:\d(?:\.\d)?)?|E-?AC-?3|DD\+)", text):
         score += 60
     elif re.search(r"\bDTS\b", text):
         score += 50
+    elif re.search(r"\b(?:AC-?3|DD(?:\d(?:\.\d)?)?)\b", text):
+        score += 40
     elif re.search(r"\bAAC\b", text):
         score += 20
     return score
@@ -286,9 +323,13 @@ def item_downloadability(item: Dict[str, Any]) -> int:
 
 
 def item_preference_with_availability(item: Dict[str, Any]) -> Tuple[int, int, int]:
-    """Prefer downloadable releases, then quality, then larger size."""
+    """Avoid explicit zero-seed releases, then prefer quality, then larger size.
+
+    "有做种" 与 "做种数未知" 视为同级：新发布的种子在 RSS 中常常还没有做种统计，
+    不能因此让一个有做种的低画质版本压过刚发布的高画质版本。
+    """
     quality, size = item_preference(item)
-    return item_downloadability(item), quality, size
+    return min(item_downloadability(item), 1), quality, size
 
 
 def promotion_of(item: Dict[str, Any]) -> str:

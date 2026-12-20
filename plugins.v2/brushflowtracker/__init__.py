@@ -120,7 +120,7 @@ class BrushFlowTracker(_PluginBase):
     plugin_name = "刷流追新"
     plugin_desc = "多站点 RSS 选种、最高画质去重、免费期监控与顺序删种"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/seed.png"
-    plugin_version = "1.1.23"
+    plugin_version = "1.1.24"
     plugin_author = "Codex"
     author_url = "https://github.com/openai"
     plugin_config_prefix = "brushflowtracker_"
@@ -142,6 +142,10 @@ class BrushFlowTracker(_PluginBase):
         self._dead_seed_wait_minutes = normalized["dead_seed_wait_minutes"]
         self._dead_seed_min_seeders = normalized["dead_seed_min_seeders"]
         self._dead_seed_delete_files = normalized["dead_seed_delete_files"]
+        self._fast_start = normalized["fast_start"]
+        self._reannounce_window_minutes = normalized["reannounce_window_minutes"]
+        self._rss_parallel = normalized["rss_parallel"]
+        self._best_version_wait_minutes = normalized["best_version_wait_minutes"]
         self._rss_interval_minutes = normalized["rss_interval_minutes"]
         self._free_monitor_interval_minutes = normalized["free_monitor_interval_minutes"]
         self._cleanup_interval_minutes = normalized["cleanup_interval_minutes"]
@@ -303,6 +307,7 @@ class BrushFlowTracker(_PluginBase):
                 "managed_count": len(self._state["managed"]),
                 "dedup_count": len(self._state["dedup_records"]),
                 "running_jobs": self._running_job_status(),
+                "last_runs": dict(self._state.get("last_runs") or {}),
             },
         )
 
@@ -373,19 +378,24 @@ class BrushFlowTracker(_PluginBase):
             return {"skipped": True, "running_seconds": elapsed}
         started = datetime.now().astimezone()
         summary = Counter()
+        executor = None
         try:
             service, error = self._qb_service()
             if error:
                 raise RuntimeError(error)
+            target_sites = self._target_sites(site_id)
+            # 先并行发出所有 RSS 请求，再同时处理 qB 存量去重；追新延迟从
+            # “所有 RSS 耗时之和 + qB 查询” 降到 “最慢的一个 RSS”。
+            executor, futures = self._start_rss_prefetch(target_sites)
             if self._highest_resolution_dedup:
                 summary["replaced"] += self._deduplicate_managed_torrents(service, site_id)
             else:
                 self._reconcile_pending_managed(service)
+            prefetched = self._collect_rss_prefetch(futures)
             self._pending_candidates = []
-            target_sites = self._target_sites(site_id)
             site_results: Dict[str, Counter] = {}
             for site in target_sites:
-                site_result = self._scan_site(site, service, defer_add=True)
+                site_result = self._scan_site(site, service, defer_add=True, prefetched=prefetched)
                 site_results[site["id"]] = site_result
                 summary.update(site_result)
             summary.update(self._flush_pending_candidates(service))
@@ -399,7 +409,55 @@ class BrushFlowTracker(_PluginBase):
             logger.error(f"刷流追新 RSS 任务失败：{str(err)}\n{traceback.format_exc()}")
             return {**dict(summary), "error": str(err)}
         finally:
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
             self._finish_job("rss", job_token)
+
+    def _fetch_rule_items(self, site: Dict[str, Any], rule: Dict[str, Any]) -> List[Any]:
+        """抓取一条 RSS 任务的原始条目；过期或解析失败时抛出异常。"""
+        auth_site = self._rule_auth_site(site, rule)
+        raw_items = RssHelper().parse(
+            url=self._rss_url(rule["url"], auth_site),
+            proxy=bool(auth_site.get("use_proxy")),
+            timeout=self._request_timeout_seconds,
+            ua=auth_site.get("user_agent") or None,
+        )
+        if raw_items is None:
+            raise RuntimeError("RSS 地址已过期")
+        if raw_items is False:
+            raise RuntimeError("RSS 获取或解析失败")
+        return list(raw_items or [])
+
+    def _start_rss_prefetch(self, sites: List[Dict[str, Any]]) -> Tuple[Optional[Any], Dict[Tuple[str, str], Any]]:
+        """在线程池中并行抓取所有启用的 RSS 任务。"""
+        jobs = [
+            (site, rule)
+            for site in sites
+            for rule in site.get("rss_rules") or []
+            if rule.get("enabled") and rule.get("url")
+        ]
+        workers = min(int(getattr(self, "_rss_parallel", 4) or 1), len(jobs))
+        if workers <= 1:
+            return None, {}
+        from concurrent.futures import ThreadPoolExecutor
+
+        executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bft-rss")
+        futures = {
+            (site["id"], str(rule.get("id"))): executor.submit(self._fetch_rule_items, site, rule)
+            for site, rule in jobs
+        }
+        return executor, futures
+
+    def _collect_rss_prefetch(self, futures: Dict[Tuple[str, str], Any]) -> Dict[Tuple[str, str], Tuple[bool, Any]]:
+        results: Dict[Tuple[str, str], Tuple[bool, Any]] = {}
+        # 单个 RSS 自带请求超时；这里再给整体留出余量，防止第三方库无限阻塞。
+        deadline = time.monotonic() + self._request_timeout_seconds * 2 + 10
+        for key, future in futures.items():
+            try:
+                results[key] = (True, future.result(timeout=max(1.0, deadline - time.monotonic())))
+            except Exception as err:
+                results[key] = (False, err if str(err) else RuntimeError("RSS 抓取超时"))
+        return results
 
     def monitor_free_expiry(self, site_id: Optional[str] = None) -> Dict[str, Any]:
         """免费到期时删除尚未完成的托管任务及其未完成文件。"""
@@ -420,6 +478,7 @@ class BrushFlowTracker(_PluginBase):
             self._recover_managed_by_tags(torrents)
             result["replacement_deleted"] += self._finalize_replacements(service, torrents)
             result["dead_seed_deleted"] += self._monitor_dead_seeds(service, torrents, site_id)
+            result["reannounced"] += self._reannounce_new_torrents(service, torrents)
             torrent_map = {str(item.get("hash") or "").lower(): item for item in torrents or []}
             now = datetime.now().astimezone()
             for torrent_hash, record in list(self._state["managed"].items()):
@@ -465,19 +524,28 @@ class BrushFlowTracker(_PluginBase):
         watch = self._state.setdefault("dead_seed_watch", {})
         deleted = 0
         active_hashes = set()
+        waiting_replacement = {
+            str(value).lower()
+            for managed in self._state["managed"].values()
+            for value in managed.get("replacement_for") or []
+        }
         for torrent in torrents or []:
             torrent_hash = str(torrent.get("hash") or "").lower()
             record = self._state["managed"].get(torrent_hash)
             if not torrent_hash or not record or (site_id and record.get("site_id") != site_id):
                 continue
             active_hashes.add(torrent_hash)
+            state = str(torrent.get("state") or "").lower()
+            if torrent_hash in waiting_replacement or any(
+                flag in state for flag in ("paused", "stopped", "queued", "checking", "moving")
+            ):
+                # 暂停/排队任务不连接 tracker，做种数恒为 0，不能据此判定死种。
+                watch.pop(torrent_hash, None)
+                continue
             progress = float(torrent.get("progress") or 0)
             speed = int(torrent.get("dlspeed") or 0)
             if progress >= 1 or int(torrent.get("amount_left") or 0) <= 0:
                 watch.pop(torrent_hash, None)
-                continue
-            if not self._has_completed_media_copy(record, torrents):
-                logger.info(f"刷流追新保护未完成追新任务不删除：{record.get('title')} | 尚无完整副本")
                 continue
             raw_seeds = torrent.get("num_seeds")
             if raw_seeds is None:
@@ -500,6 +568,16 @@ class BrushFlowTracker(_PluginBase):
             since = parse_datetime(entry.get("since"), now) or now
             if (now - since).total_seconds() < self._dead_seed_wait_minutes * 60:
                 continue
+            # 资源没有完整副本时，先成功切换到备用版本再删除死种，
+            # 保证同一资源始终至少保留一个下载任务；没有备用版本则继续保护。
+            switched = False
+            if not self._has_completed_media_copy(record, torrents):
+                if not self._activate_dead_seed_fallback(service, record):
+                    logger.info(
+                        f"刷流追新保护死种任务：{record.get('title')} | 尚无完整副本且没有可切换的备用版本"
+                    )
+                    continue
+                switched = True
             if not service.instance.delete_torrents(
                 ids=[torrent_hash], delete_file=self._dead_seed_delete_files
             ):
@@ -521,7 +599,7 @@ class BrushFlowTracker(_PluginBase):
             watch.pop(torrent_hash, None)
             self._archive_managed(torrent_hash, "持续无做种且无下载速度，判定死种后删除", site_id=record.get("site_id"))
             logger.warning(f"刷流追新删除死种：{record.get('title')} | 等待={self._dead_seed_wait_minutes}分钟")
-            if self._activate_dead_seed_fallback(service, record):
+            if switched or self._activate_dead_seed_fallback(service, record):
                 logger.info(f"刷流追新已切换死种备用版本：{record.get('title')}")
         for torrent_hash in list(watch):
             if torrent_hash not in active_hashes:
@@ -577,24 +655,26 @@ class BrushFlowTracker(_PluginBase):
         finally:
             self._finish_job("cleanup", job_token)
 
-    def _scan_site(self, site: Dict[str, Any], service: Any, defer_add: bool = False) -> Counter:
+    def _scan_site(
+        self,
+        site: Dict[str, Any],
+        service: Any,
+        defer_add: bool = False,
+        prefetched: Optional[Dict[Tuple[str, str], Tuple[bool, Any]]] = None,
+    ) -> Counter:
         result = Counter()
         for rule in site.get("rss_rules") or []:
             if not rule.get("enabled") or not rule.get("url"):
                 continue
             try:
-                auth_site = self._rule_auth_site(site, rule)
-                rss_url = self._rss_url(rule["url"], auth_site)
-                raw_items = RssHelper().parse(
-                    url=rss_url,
-                    proxy=bool(auth_site.get("use_proxy")),
-                    timeout=self._request_timeout_seconds,
-                    ua=auth_site.get("user_agent") or None,
-                )
-                if raw_items is None:
-                    raise RuntimeError("RSS 地址已过期")
-                if raw_items is False:
-                    raise RuntimeError("RSS 获取或解析失败")
+                cached = (prefetched or {}).get((site["id"], str(rule.get("id"))))
+                if cached is not None:
+                    ok, payload = cached
+                    if not ok:
+                        raise payload
+                    raw_items = payload
+                else:
+                    raw_items = self._fetch_rule_items(site, rule)
                 result["fetched"] += len(raw_items or [])
                 now = datetime.now().astimezone()
                 candidates = []
@@ -754,7 +834,6 @@ class BrushFlowTracker(_PluginBase):
 
     def _remember_dead_seed_fallbacks(self, grouped: Dict[str, List[Dict[str, Any]]], selected: Dict[str, Dict[str, Any]]) -> None:
         """Persist non-winning candidates so a later dead-seed replacement bypasses RSS age limits."""
-        fallback_state = self._state.setdefault("dead_seed_fallbacks", {})
         for key, rows in grouped.items():
             winner = selected.get(key)
             if not winner:
@@ -793,7 +872,7 @@ class BrushFlowTracker(_PluginBase):
 
     def _activate_dead_seed_fallback(self, service: Any, record: Dict[str, Any]) -> bool:
         """Add the best saved alternative without applying the original RSS age window again."""
-        key = str(record.get("media_key") or "")
+        key = str(record.get("media_key") or "") or str(self._managed_item(record).get("media_key") or "")
         rows = list(self._state.get("dead_seed_fallbacks", {}).get(key) or [])
         if not rows:
             return False
@@ -864,18 +943,104 @@ class BrushFlowTracker(_PluginBase):
         """Pause old candidates during an upgrade; deletion is deferred until replacement completes."""
         if not hashes:
             return True
+        return BrushFlowTracker._call_torrent_action(
+            instance, hashes, ("pause_torrents", "stop_torrents"), ("torrents_pause", "torrents_stop"), "暂停"
+        )
+
+    @staticmethod
+    def _call_torrent_action(
+        instance: Any,
+        hashes: List[str],
+        method_names: Tuple[str, ...],
+        client_method_names: Tuple[str, ...],
+        action_name: str,
+    ) -> bool:
+        """兼容 MoviePilot 内置 qB（start/stop_torrents、qbc）与自定义适配器（pause/resume_torrents、client）。"""
         try:
-            method = getattr(instance, "pause_torrents", None)
-            if callable(method):
-                return bool(method(ids=hashes))
-            client = getattr(instance, "client", None)
-            method = getattr(client, "torrents_pause", None)
-            if callable(method):
-                method(torrent_hashes=hashes)
-                return True
+            for name in method_names:
+                method = getattr(instance, name, None)
+                if callable(method):
+                    return bool(method(ids=hashes))
+            for client_attr in ("client", "qbc"):
+                client = getattr(instance, client_attr, None)
+                for name in client_method_names:
+                    method = getattr(client, name, None)
+                    if callable(method):
+                        method(torrent_hashes=hashes)
+                        return True
         except Exception as err:
-            logger.warning(f"刷流追新暂停旧版本失败：{err}")
+            logger.warning(f"刷流追新{action_name}任务失败：{err}")
         return False
+
+    @staticmethod
+    def _resume_torrents(instance: Any, hashes: List[str]) -> bool:
+        """Resume paused old candidates when their replacement no longer exists."""
+        if not hashes:
+            return True
+        return BrushFlowTracker._call_torrent_action(
+            instance, hashes, ("resume_torrents", "start_torrents"), ("torrents_resume", "torrents_start"), "恢复"
+        )
+
+    @staticmethod
+    def _qb_client(instance: Any) -> Any:
+        """MoviePilot 内置 qB 的客户端在 qbc，自定义适配器在 client。"""
+        return getattr(instance, "qbc", None) or getattr(instance, "client", None)
+
+    @classmethod
+    def _reannounce_torrents(cls, instance: Any, hashes: List[str]) -> bool:
+        """立即向 tracker 汇报，尽快拿到 peer 列表。"""
+        client = cls._qb_client(instance)
+        method = getattr(client, "torrents_reannounce", None)
+        if not hashes or not callable(method):
+            return False
+        try:
+            method(torrent_hashes=hashes)
+            return True
+        except Exception as err:
+            logger.debug(f"刷流追新重新汇报失败：{err}")
+            return False
+
+    @classmethod
+    def _fast_start_torrents(cls, instance: Any, hashes: List[str]) -> None:
+        """强制开始（跳过 qB 排队上限）并立即汇报，缩短新种起速时间。
+
+        直接调用 qB 客户端：MoviePilot 的 torrents_set_force_start 仅在下载器开启
+        “强制作种”时才生效。
+        """
+        client = cls._qb_client(instance)
+        method = getattr(client, "torrents_set_force_start", None)
+        if callable(method):
+            try:
+                method(enable=True, torrent_hashes=hashes)
+            except Exception as err:
+                logger.debug(f"刷流追新强制开始失败：{err}")
+        cls._reannounce_torrents(instance, hashes)
+
+    def _reannounce_new_torrents(self, service: Any, torrents: List[Dict[str, Any]]) -> int:
+        """新任务在时间窗口内仍无做种或无速度时重新汇报，加快起速。"""
+        window = int(getattr(self, "_reannounce_window_minutes", 0) or 0)
+        if window <= 0:
+            return 0
+        now = datetime.now().astimezone()
+        hashes = []
+        for torrent in torrents or []:
+            torrent_hash = str(torrent.get("hash") or "").lower()
+            record = self._state["managed"].get(torrent_hash)
+            if not record or self._torrent_is_complete(torrent):
+                continue
+            state = str(torrent.get("state") or "").lower()
+            if any(flag in state for flag in ("paused", "stopped", "queued", "checking", "moving", "error")):
+                continue
+            added_at = parse_datetime(record.get("added_at"), now)
+            if not added_at or (now - added_at).total_seconds() > window * 60:
+                continue
+            seeds = torrent.get("num_seeds")
+            if int(torrent.get("dlspeed") or 0) <= 0 or (seeds is not None and int(seeds or 0) <= 0):
+                hashes.append(torrent_hash)
+        if hashes and self._reannounce_torrents(service.instance, hashes):
+            logger.info(f"刷流追新新任务尚未起速，已重新汇报：{len(hashes)} 个")
+            return len(hashes)
+        return 0
 
     @staticmethod
     def _has_completed_in_group(rows: List[Tuple[str, Dict[str, Any], Dict[str, Any]]]) -> bool:
@@ -932,10 +1097,23 @@ class BrushFlowTracker(_PluginBase):
             old_hashes = [str(value).lower() for value in (record.get("replacement_for") or [])]
             if not old_hashes or new_hash in handled:
                 continue
-            if not self._torrent_is_complete(torrent_map.get(str(new_hash).lower())):
+            new_torrent = torrent_map.get(str(new_hash).lower())
+            if new_torrent is None:
+                # 替代任务已不在 qB（被手动删除等），恢复被暂停的旧版本继续下载。
+                waiting = [h for h in old_hashes if h in torrent_map]
+                if waiting and self._resume_torrents(service.instance, waiting):
+                    logger.info(f"刷流追新替代任务已不存在，恢复旧版本：{record.get('title')}")
+                record.pop("replacement_for", None)
+                handled.add(new_hash)
+                continue
+            if not self._torrent_is_complete(new_torrent):
                 continue
             deletable = [h for h in old_hashes if h in torrent_map and not self._torrent_is_complete(torrent_map[h])]
-            if deletable and service.instance.delete_torrents(ids=deletable, delete_file=True):
+            if deletable:
+                if not service.instance.delete_torrents(ids=deletable, delete_file=True):
+                    # 保留替代关系，下一轮继续尝试，避免旧任务永久处于暂停状态。
+                    logger.warning(f"刷流追新删除已被替代的旧版本失败，下轮重试：{record.get('title')}")
+                    continue
                 deleted += len(deletable)
                 for old_hash in deletable:
                     self._archive_managed(old_hash, f"替代任务已完成，清理旧版本：{record.get('title')}")
@@ -1006,7 +1184,11 @@ class BrushFlowTracker(_PluginBase):
                     )
                     continue
                 if not has_completed:
-                    self._pause_torrents(service.instance, [torrent_hash])
+                    if self._pause_torrents(service.instance, [torrent_hash]):
+                        # 由最佳版本记录替代关系：最佳版本完成后删除，最佳版本消失时恢复。
+                        waiting = winner[1].setdefault("replacement_for", [])
+                        if torrent_hash not in waiting:
+                            waiting.append(torrent_hash)
                     logger.info(
                         f"刷流追新保护资源最后一个未完成任务：{record.get('title')} | 尚无完整副本"
                     )
@@ -1052,9 +1234,21 @@ class BrushFlowTracker(_PluginBase):
                 self._log_selection(record["site"], record["rule"], item, "排除", "所有站点同一资源已保留更高画质或更大体积版本")
 
         self._remember_dead_seed_fallbacks(grouped, selected)
+        waiting = [key for key, record in selected.items() if self._should_wait_for_better(record)]
+        for key in waiting:
+            record = selected.pop(key)
+            result["waiting"] += 1
+            record.get("site_result", Counter())["waiting"] += 1
+            # 只写日志不写处理记录：等待中的条目每轮都会重新评估，写记录会刷屏。
+            logger.info(
+                f"刷流追新选种 | 站点={record['site'].get('name')} | 任务={record['rule'].get('name')} | "
+                f"结果=等待 | 原因=发布未满 {self._best_version_wait_minutes} 分钟，等待更优版本 | "
+                f"名称={record['item'].get('title')}"
+            )
+        snapshot = self._torrent_snapshot(service) if selected else None
         for record in selected.values():
             site, rule, item = record["site"], record["rule"], record["item"]
-            if self._add_item(site, rule, item, service):
+            if self._add_item(site, rule, item, service, snapshot=snapshot):
                 result["added"] += 1
                 record.get("site_result", Counter())["added"] += 1
                 self._log_selection(site, rule, item, "添加", "符合全部条件且为所有站点全局最佳版本")
@@ -1073,6 +1267,32 @@ class BrushFlowTracker(_PluginBase):
                 record.get("site_result", Counter())["add_failed"] += 1
                 self._log_selection(site, rule, item, "失败", "qBittorrent 添加失败")
         return result
+
+    def _should_wait_for_better(self, record: Dict[str, Any]) -> bool:
+        """发布不足等待时间时暂缓添加；若下一轮会超出规则的发种时间范围则立即添加。
+
+        已有托管任务的资源不等待：此时走“暂停旧版本、新版本完成后替换”的升级路径。
+        """
+        wait_seconds = int(getattr(self, "_best_version_wait_minutes", 0) or 0) * 60
+        if wait_seconds <= 0 or not self._highest_resolution_dedup:
+            return False
+        item, rule = record["item"], record["rule"]
+        pubdate = item.get("pubdate")
+        if not pubdate:
+            return False
+        now = record.get("now") or datetime.now().astimezone()
+        age = (now - pubdate).total_seconds()
+        if age >= wait_seconds:
+            return False
+        if self._inferior_managed_hashes(record["site"]["id"], item):
+            return False
+        factors = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86400}
+        age_to = rule.get("publish_age_to_value")
+        if age_to not in (None, ""):
+            limit = float(age_to) * factors.get(str(rule.get("publish_age_to_unit") or "minutes"), 60)
+            if age + self._rss_interval_minutes * 60 >= limit:
+                return False
+        return True
 
     def _fetch_detail_promotion(self, site: Dict[str, Any], raw: Dict[str, Any], now: datetime) -> Optional[Dict[str, Any]]:
         """读取 NexusPHP 详情页的免费徽章与剩余时间，弥补 RSS 不返回促销字段的站点。"""
@@ -1221,7 +1441,32 @@ class BrushFlowTracker(_PluginBase):
     def _rss_url(url: str, site: Optional[Dict[str, Any]] = None) -> str:
         return BrushFlowTracker._append_site_auth(url, site, include_rss_key=True)
 
-    def _add_item(self, site: Dict[str, Any], rule: Dict[str, Any], item: Dict[str, Any], service: Any) -> bool:
+    @staticmethod
+    def _torrent_snapshot(service: Any) -> Optional[Dict[str, Any]]:
+        """读取一次 qB 任务快照，供同一批次的多次添加复用。"""
+        if not hasattr(service.instance, "get_torrents"):
+            return None
+        try:
+            torrents, failed = service.instance.get_torrents()
+        except Exception as error:
+            logger.warning(f"刷流追新添加前读取 qB 任务快照失败：{error}")
+            return None
+        if failed:
+            return None
+        torrents = list(torrents or [])
+        return {
+            "torrents": torrents,
+            "hashes": {str(row.get("hash") or "").lower() for row in torrents if row.get("hash")},
+        }
+
+    def _add_item(
+        self,
+        site: Dict[str, Any],
+        rule: Dict[str, Any],
+        item: Dict[str, Any],
+        service: Any,
+        snapshot: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         task_name = str(rule.get("name") or "RSS 任务").strip()
         tags = [task_name]
         inferior_hashes = (
@@ -1229,22 +1474,10 @@ class BrushFlowTracker(_PluginBase):
             if self._highest_resolution_dedup
             else []
         )
-        existing_hashes: Optional[set] = None
-        before_add: Optional[List[Dict[str, Any]]] = None
-        if hasattr(service.instance, "get_torrents"):
-            try:
-                before_add, failed = service.instance.get_torrents()
-                if not failed:
-                    existing_hashes = {
-                        str(row.get("hash") or "").lower()
-                        for row in before_add or []
-                        if row.get("hash")
-                    }
-                else:
-                    before_add = None
-            except Exception as error:
-                before_add = None
-                logger.warning(f"刷流追新添加前读取 qB 任务快照失败：{error}")
+        if snapshot is None:
+            snapshot = self._torrent_snapshot(service)
+        before_add: Optional[List[Dict[str, Any]]] = snapshot["torrents"] if snapshot else None
+        existing_hashes: Optional[set] = set(snapshot["hashes"]) if snapshot else None
         success, torrent_ids = service.instance.add_torrent(content=item["enclosure"], tag=task_name)
         if not success:
             return False
@@ -1253,6 +1486,11 @@ class BrushFlowTracker(_PluginBase):
             hashes = self._find_added_hashes(
                 service, task_name, item["title"], existing_hashes=existing_hashes
             )
+        if snapshot is not None:
+            # 新任务计入快照，避免同批次后续添加把它误认为自己的新任务。
+            snapshot["hashes"].update(hashes)
+        if hashes and getattr(self, "_fast_start", False):
+            self._fast_start_torrents(service.instance, hashes)
         now = datetime.now().astimezone()
         identity = normalize_item(item, now)
         record = {
