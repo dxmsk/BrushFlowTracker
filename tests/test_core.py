@@ -441,3 +441,11 @@ def test_ambiguous_season_release_detection():
     assert core.is_ambiguous_season_release("Show.S01.2026.1080p.WEB-DL", subtitle="第15集") is False
     assert core.is_ambiguous_season_release("Show.S01.Complete.2026.1080p.WEB-DL") is False
     assert core.is_ambiguous_season_release("Show.S01.2026.1080p.WEB-DL", subtitle="全24集") is False
+
+
+def test_chinese_prefix_with_year_shares_media_key_across_resolutions():
+    t1080 = "乘风2026.Sisters.Who.Make.Waves.S07.2020.1080p.WEB-DL.H.264.AAC2.0-HHWEB"
+    t4k = "乘风2026.Sisters.Who.Make.Waves.S07.2020.2160p.WEB-DL.H.265.AAC2.0-HHWEB"
+    rss_4k = "[综艺]Sisters Who Make Waves S07 2020 2160p WEB-DL H.265 AAC2.0-HHWEB"
+    assert core.media_key(t1080) == core.media_key(t4k)
+    assert core.media_key(t4k) == core.media_key(rss_4k)

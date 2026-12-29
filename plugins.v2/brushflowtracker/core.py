@@ -163,11 +163,22 @@ def _canonical_series_title(text: str) -> str:
         r"(?<![A-Z0-9])S\s*\d{1,3}(?!\d)",
         r"(?<!\d)(?:8K|4K|UHD|4320P|2160[PI]|1080[PI]|720P|576P|480P)(?!\d)",
     ):
-        match = re.search(pattern, text)
-        if match and match.start() > 0:
-            markers.append(match.start())
-    title = text[:min(markers)] if markers else text
-    words = re.findall(r"[A-Z0-9]+", title)
+        for match in re.finditer(pattern, text):
+            if match.start() > 0:
+                markers.append(match.start())
+    markers.sort()
+    chosen = None
+    for pos in markers:
+        if re.search(r"[A-Z0-9]", text[:pos]):
+            chosen = pos
+            break
+    if chosen is not None:
+        title = re.sub(r"^[\u4e00-\u9fff·\s]+20\d{2}(?=[\s._-])", "", text[:chosen])
+        words = re.findall(r"[A-Z0-9]+", title)
+    elif markers:
+        return re.sub(r"[\W_]+", " ", text[:markers[0]], flags=re.UNICODE).strip()
+    else:
+        words = re.findall(r"[A-Z0-9]+", text)
     normalized = []
     for word in words:
         # PT sites occasionally use singular/plural variants for the same English title.
