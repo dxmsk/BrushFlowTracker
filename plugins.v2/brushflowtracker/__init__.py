@@ -10,7 +10,7 @@ import time
 import traceback
 import uuid
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from html import unescape
 from types import SimpleNamespace
@@ -25,7 +25,9 @@ from app.plugins import _PluginBase
 from app.scheduler import Scheduler
 
 from .core import (
+    detect_resolution,
     first_cleanup_rule,
+    is_ambiguous_season_release,
     item_preference,
     item_preference_with_availability,
     isoformat,
@@ -120,7 +122,7 @@ class BrushFlowTracker(_PluginBase):
     plugin_name = "刷流追新"
     plugin_desc = "多站点 RSS 选种、最高画质去重、免费期监控与顺序删种"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/seed.png"
-    plugin_version = "1.1.24"
+    plugin_version = "1.1.25"
     plugin_author = "Codex"
     author_url = "https://github.com/openai"
     plugin_config_prefix = "brushflowtracker_"
@@ -476,6 +478,7 @@ class BrushFlowTracker(_PluginBase):
                 raise RuntimeError("读取 qBittorrent 任务失败")
             self._reconcile_pending_managed(service, torrents)
             self._recover_managed_by_tags(torrents)
+            self._prune_stale_managed(torrents)
             result["replacement_deleted"] += self._finalize_replacements(service, torrents)
             result["dead_seed_deleted"] += self._monitor_dead_seeds(service, torrents, site_id)
             result["reannounced"] += self._reannounce_new_torrents(service, torrents)
@@ -623,6 +626,7 @@ class BrushFlowTracker(_PluginBase):
                 raise RuntimeError("读取 qBittorrent 任务失败")
             self._reconcile_pending_managed(service, torrents)
             self._recover_managed_by_tags(torrents)
+            self._prune_stale_managed(torrents)
             result["replacement_deleted"] += self._finalize_replacements(service, torrents)
             for site in self._target_sites(site_id):
                 rules = site.get("cleanup_rules") or []
@@ -853,7 +857,7 @@ class BrushFlowTracker(_PluginBase):
         stored_item = {
             key: source_item.get(key)
             for key in (
-                "title", "enclosure", "link", "description", "size", "resolution",
+                "title", "enclosure", "link", "size", "resolution",
                 "resolution_rank", "quality_rank", "media_key", "series_alias", "promotion",
                 "promotion_known", "seeders",
             )
@@ -865,10 +869,10 @@ class BrushFlowTracker(_PluginBase):
             "rule": {"id": row["rule"].get("id"), "name": row["rule"].get("name")},
             "item": stored_item,
             "url_key": url_key,
-            "saved_at": isoformat(row.get("now")),
+            "saved_at": isoformat(row.get("now") or datetime.now().astimezone()),
         })
         existing_rows.sort(key=lambda item: self._selection_preference(normalize_item(item["item"])), reverse=True)
-        fallback_state[key] = existing_rows[:10]
+        fallback_state[key] = existing_rows[:5]
 
     def _activate_dead_seed_fallback(self, service: Any, record: Dict[str, Any]) -> bool:
         """Add the best saved alternative without applying the original RSS age window again."""
@@ -906,10 +910,22 @@ class BrushFlowTracker(_PluginBase):
 
     def _managed_item(self, record: Dict[str, Any], torrent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         torrent = torrent or {}
-        title = str(torrent.get("name") or record.get("title") or "").strip()
-        context = str(record.get("description") or record.get("series_alias") or "")
+        record_title = str(record.get("title") or "").strip()
+        torrent_name = str(torrent.get("name") or "").strip()
+        title = torrent_name or record_title
+        context_parts = [
+            record_title if torrent_name and record_title and record_title != torrent_name else "",
+            str(record.get("description") or ""),
+            str(record.get("series_alias") or ""),
+        ]
+        context = " ".join(part for part in context_parts if part).strip()
         size = int(torrent.get("size") or torrent.get("total_size") or record.get("size") or 0)
-        return normalize_item({"title": title, "description": context, "size": size})
+        item = normalize_item({"title": title, "description": context, "size": size})
+        # 保留入队时从完整 RSS（含副标题集号）算出的 media_key，避免被不含集号的 qB 种子名覆盖。
+        saved_key = str(record.get("media_key") or "").strip()
+        if saved_key and not record.get("recovered"):
+            item["media_key"] = saved_key
+        return item
 
     def _inferior_managed_hashes(self, _site_id: str, item: Dict[str, Any]) -> List[str]:
         """Find strictly worse managed tasks across every configured site."""
@@ -1132,6 +1148,7 @@ class BrushFlowTracker(_PluginBase):
             return 0
         self._reconcile_pending_managed(service, torrents)
         self._recover_managed_by_tags(torrents)
+        self._prune_stale_managed(torrents)
         torrent_map = {
             str(torrent.get("hash") or "").lower(): torrent
             for torrent in torrents or []
@@ -1144,14 +1161,22 @@ class BrushFlowTracker(_PluginBase):
                 continue
             item = self._managed_item(record, torrent)
             record.update({
-                "title": item["title"],
                 "resolution": item["resolution"],
                 "resolution_rank": item["resolution_rank"],
                 "quality_rank": item["quality_rank"],
                 "media_key": item["media_key"],
                 "size": item["size"],
             })
+            if not record.get("title"):
+                record["title"] = item["title"]
             key = self._site_media_key(str(record.get("site_id") or ""), item)
+            # 若仅有季号（如 S01）而无集号且非明确完结包，禁止跨 hash 归并去重，避免同季不同集互相暂停或误删。
+            if is_ambiguous_season_release(
+                str(record.get("title") or item["title"]),
+                str(record.get("description") or ""),
+                str(record.get("series_alias") or ""),
+            ):
+                key = f"{key}:hash:{str(torrent_hash).lower()}"
             groups.setdefault(key, []).append((str(torrent_hash).lower(), record, torrent))
 
         deleted = 0
@@ -1505,7 +1530,7 @@ class BrushFlowTracker(_PluginBase):
             "quality_rank": item.get("quality_rank", identity["quality_rank"]),
             "media_key": item.get("media_key", identity["media_key"]),
             "series_alias": item.get("series_alias"),
-            "description": item.get("description") or item.get("summary") or item.get("subtitle") or "",
+            "description": str(item.get("description") or item.get("summary") or item.get("subtitle") or "")[:300],
             "size": item.get("size") or 0,
             "promotion": item["promotion"],
             "free_until": isoformat(item.get("free_until")),
@@ -1649,6 +1674,38 @@ class BrushFlowTracker(_PluginBase):
         ]
         return "；".join(rule_parts), "；".join(actual_parts)
 
+    @staticmethod
+    def _normalize_match_text(text: str) -> str:
+        """Strip bracketed category/subtitle segments and normalize separators."""
+        cleaned = re.sub(r"\[[^\]]*\]|【[^】]*】", " ", str(text or ""))
+        cleaned = re.sub(r"[\._\-:/\\|]+", " ", cleaned)
+        return re.sub(r"\s+", " ", cleaned).strip().upper()
+
+    @classmethod
+    def _torrent_matches_title(cls, torrent_name: str, rss_title: str) -> bool:
+        name = str(torrent_name or "").strip()
+        title = str(rss_title or "").strip()
+        if not name or not title:
+            return False
+        if name == title or title in name or name in title:
+            return True
+        norm_name = cls._normalize_match_text(name)
+        norm_title = cls._normalize_match_text(title)
+        if norm_name and norm_title and (norm_name == norm_title or norm_title in norm_name or norm_name in norm_title):
+            return True
+        # 兼容 qB 种子名带中文前缀、去掉 E 集号但保留主剧名/分辨率/制作组的情况。
+        name_tokens = set(re.findall(r"[A-Z0-9]{2,}", norm_name))
+        title_tokens = set(re.findall(r"[A-Z0-9]{2,}", norm_title))
+        if not name_tokens or not title_tokens:
+            return False
+        res_name = detect_resolution(name)[0]
+        res_title = detect_resolution(title)[0]
+        if res_name != "OTHER" and res_title != "OTHER" and res_name != res_title:
+            return False
+        overlap = len(name_tokens & title_tokens)
+        smaller = min(len(name_tokens), len(title_tokens))
+        return overlap >= 3 and (overlap / smaller) >= 0.6
+
     def _find_added_hashes(
         self,
         service: Any,
@@ -1672,7 +1729,7 @@ class BrushFlowTracker(_PluginBase):
                     name = str(item.get("name") or "").strip()
                     if task_name not in tags:
                         continue
-                    if name == title.strip() or title.strip() in name or name in title.strip():
+                    if self._torrent_matches_title(name, title):
                         matches.append(item)
                 matches.sort(key=lambda item: int(item.get("added_on") or 0), reverse=True)
                 if matches:
@@ -1818,7 +1875,7 @@ class BrushFlowTracker(_PluginBase):
                     continue
                 tags = set(split_terms(item.get("tags")))
                 name = str(item.get("name") or "").strip()
-                if task_name in tags and title and (name == title or title in name or name in title):
+                if task_name in tags and self._torrent_matches_title(name, title):
                     matched_hash = torrent_hash
                     if matched_hash:
                         break
@@ -2068,8 +2125,65 @@ class BrushFlowTracker(_PluginBase):
         finally:
             self._state_save_lock.release()
 
+    def _prune_stale_managed(self, torrents: List[Dict[str, Any]]) -> int:
+        """Remove managed entries that no longer exist in qBittorrent (after grace period)."""
+        active_hashes = {
+            str(item.get("hash") or "").lower()
+            for item in torrents or []
+            if item.get("hash")
+        }
+        now = datetime.now().astimezone()
+        removed = 0
+        for torrent_hash, record in list(self._state.get("managed", {}).items()):
+            if str(torrent_hash).lower() in active_hashes:
+                continue
+            added_at = parse_datetime(record.get("added_at"), now)
+            if added_at and (now - added_at).total_seconds() < 3600:
+                continue
+            self._state["managed"].pop(torrent_hash, None)
+            removed += 1
+        return removed
+
+    def _prune_state(self) -> None:
+        """Bound persisted runtime_state collections so SQLite state never bloats."""
+        now = datetime.now().astimezone()
+        self._state["processed_urls"] = dict(list(self._state.get("processed_urls", {}).items())[-20000:])
+        self._state["dead_seed_urls"] = dict(list(self._state.get("dead_seed_urls", {}).items())[-5000:])
+
+        # 1. dead_seed_fallbacks: TTL + strip bloated description + cap count
+        fb_ttl_minutes = max(int(getattr(self, "_dead_seed_wait_minutes", 120) or 120) * 4, 48 * 60)
+        fb_cutoff = now - timedelta(minutes=min(fb_ttl_minutes, 7 * 24 * 60))
+        pruned_fb: List[Tuple[datetime, str, List[Dict[str, Any]]]] = []
+        for key, rows in (self._state.get("dead_seed_fallbacks") or {}).items():
+            kept = []
+            newest = None
+            for row in rows or []:
+                saved_at = parse_datetime(row.get("saved_at"), now)
+                if saved_at and saved_at < fb_cutoff:
+                    continue
+                if isinstance(row.get("item"), dict) and "description" in row["item"]:
+                    row = {**row, "item": {k: v for k, v in row["item"].items() if k != "description"}}
+                kept.append(row)
+                if saved_at and (newest is None or saved_at > newest):
+                    newest = saved_at
+            if kept:
+                pruned_fb.append((newest or now, key, kept[:5]))
+        pruned_fb.sort(key=lambda entry: entry[0], reverse=True)
+        self._state["dead_seed_fallbacks"] = {key: rows for _ts, key, rows in pruned_fb[:1000]}
+
+        # 2. dedup_records: keep recent 30 days and cap to 5000 entries
+        dedup_cutoff = now - timedelta(days=30)
+        pruned_dedup: List[Tuple[datetime, str, Dict[str, Any]]] = []
+        for key, record in (self._state.get("dedup_records") or {}).items():
+            updated_at = parse_datetime(record.get("updated_at"), now) if isinstance(record, dict) else None
+            if updated_at and updated_at < dedup_cutoff:
+                continue
+            pruned_dedup.append((updated_at or now, key, record))
+        pruned_dedup.sort(key=lambda entry: entry[0], reverse=True)
+        self._state["dedup_records"] = {key: rec for _ts, key, rec in pruned_dedup[:5000]}
+
     def _save_state(self) -> None:
-        self._state["processed_urls"] = dict(list(self._state["processed_urls"].items())[-20000:])
+        self._prune_state()
         self.save_data(self.STATE_KEY, self._state)
 
     @staticmethod

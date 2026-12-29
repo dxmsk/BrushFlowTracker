@@ -433,3 +433,11 @@ def test_unknown_seed_count_does_not_lose_to_seeded_lower_quality():
     new_4k = core.normalize_item({"title": "Show S01E01 2160p WEB-DL", "enclosure": "u1"})
     seeded_1080 = core.normalize_item({"title": "Show S01E01 1080p WEB-DL", "enclosure": "u2", "seeders": 9})
     assert core.choose_highest([seeded_1080, new_4k]) == [new_4k]
+
+
+def test_ambiguous_season_release_detection():
+    assert core.is_ambiguous_season_release("妾本草芥.Revenge.from.a.Wife.S01.2026.1080p.LINETV.WEB-DL.H264.AAC-ADWeb") is True
+    assert core.is_ambiguous_season_release("Show.S01E05.2026.1080p.WEB-DL") is False
+    assert core.is_ambiguous_season_release("Show.S01.2026.1080p.WEB-DL", subtitle="第15集") is False
+    assert core.is_ambiguous_season_release("Show.S01.Complete.2026.1080p.WEB-DL") is False
+    assert core.is_ambiguous_season_release("Show.S01.2026.1080p.WEB-DL", subtitle="全24集") is False

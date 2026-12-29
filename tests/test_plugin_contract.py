@@ -1172,3 +1172,74 @@ def test_best_version_wait_defers_fresh_release_but_respects_age_window(plugin_m
     record["rule"] = {"id": "r", "name": "T"}
     record["item"] = {**item, "pubdate": now - timedelta(minutes=11)}
     assert plugin._should_wait_for_better(record) is False
+
+
+def test_save_state_prunes_fallbacks_dedup_and_stale_managed(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"dead_seed_wait_minutes": 120})
+    now = datetime.now().astimezone()
+    old_ts = (now - timedelta(days=40)).isoformat()
+    recent_ts = (now - timedelta(hours=2)).isoformat()
+    plugin._state["dead_seed_fallbacks"] = {
+        "expired": [{"url_key": "u1", "saved_at": old_ts, "item": {"title": "Old", "description": "big"}}],
+        "fresh": [{"url_key": "u2", "saved_at": recent_ts, "item": {"title": "New", "description": "big html"}}],
+    }
+    plugin._state["dedup_records"] = {
+        "old_key": {"title": "Old", "updated_at": old_ts},
+        "new_key": {"title": "New", "updated_at": recent_ts},
+    }
+    plugin._state["managed"] = {
+        "alive": {"site_id": "a", "title": "Alive", "added_at": old_ts},
+        "gone_old": {"site_id": "a", "title": "GoneOld", "added_at": old_ts},
+        "gone_recent": {"site_id": "a", "title": "GoneRecent", "added_at": now.isoformat()},
+    }
+    removed = plugin._prune_stale_managed([{"hash": "alive"}])
+    assert removed == 1
+    assert set(plugin._state["managed"].keys()) == {"alive", "gone_recent"}
+
+    plugin._save_state()
+    assert list(plugin._state["dead_seed_fallbacks"].keys()) == ["fresh"]
+    assert "description" not in plugin._state["dead_seed_fallbacks"]["fresh"][0]["item"]
+    assert list(plugin._state["dedup_records"].keys()) == ["new_key"]
+
+
+def test_dedup_does_not_pause_or_merge_ambiguous_bare_season_episodes(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"highest_resolution_dedup": True})
+    now = datetime.now().astimezone().isoformat()
+    plugin._state["managed"] = {
+        "h1": {"site_id": "a", "title": "后会友期.I.Miss.You.S01.2026.1080p.MGTV.WEB-DL.H265.AAC-ADWeb", "added_at": now, "recovered": True},
+        "h2": {"site_id": "a", "title": "后会友期.I.Miss.You.S01.2026.2160p.MGTV.WEB-DL.H265.AAC-ADWeb", "added_at": now, "recovered": True},
+    }
+    paused = []
+    deleted = []
+
+    class Inst:
+        def get_torrents(self):
+            return [
+                {"hash": "h1", "name": "后会友期.I.Miss.You.S01.2026.1080p.MGTV.WEB-DL.H265.AAC-ADWeb", "progress": 0.2, "amount_left": 100, "size": 1000, "tags": "A"},
+                {"hash": "h2", "name": "后会友期.I.Miss.You.S01.2026.2160p.MGTV.WEB-DL.H265.AAC-ADWeb", "progress": 1.0, "amount_left": 0, "size": 2000, "tags": "A"},
+            ], False
+
+        def pause_torrents(self, ids):
+            paused.extend(ids)
+            return True
+
+        def delete_torrents(self, ids, delete_file=False):
+            deleted.extend(ids)
+            return True
+
+    service = type("Service", (), {"instance": Inst()})()
+    assert plugin._deduplicate_managed_torrents(service) == 0
+    assert paused == []
+    assert deleted == []
+
+
+def test_torrent_matches_title_handles_pt_subtitle_and_dot_names(plugin_module):
+    cls = plugin_module.BrushFlowTracker
+    rss_title = "[综艺]I Miss You S01E19 Immersive 2026 1080p MGTV WEB-DL H265 AAC-ADWeb[后会友期 第一季 沉浸版 第11期（上）]"
+    qb_name = "后会友期.I.Miss.You.S01.2026.1080p.MGTV.WEB-DL.H265.AAC-ADWeb"
+    assert cls._torrent_matches_title(qb_name, rss_title) is True
+    # 不同分辨率不应误匹配
+    qb_4k = "后会友期.I.Miss.You.S01.2026.2160p.MGTV.WEB-DL.H265.AAC-ADWeb"
+    assert cls._torrent_matches_title(qb_4k, rss_title) is False

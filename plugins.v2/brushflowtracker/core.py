@@ -135,6 +135,26 @@ def _episode_identity(text: str) -> Tuple[Optional[int], Optional[int], Optional
     return (int(season_match.group(1)), None, None) if season_match else (None, None, None)
 
 
+def is_ambiguous_season_release(title: str, context: str = "", subtitle: str = "") -> bool:
+    """True when a release only carries a season marker (e.g. S01) without an
+    episode number or explicit complete-season pack marker.
+
+    Some PT sites use the season folder name (without E01/E02) as the qB
+    torrent name for individual episodes; grouping distinct hashes under a
+    bare S01 key would wrongly treat different episodes as duplicates.
+    """
+    raw_text = unicodedata.normalize("NFKC", title or "")
+    context_text = unicodedata.normalize("NFKC", context or "")
+    subtitle_text = re.sub(r"<[^>]+>", " ", unicodedata.normalize("NFKC", subtitle or "")).strip()
+    combined = f"{raw_text} {context_text} {subtitle_text}".upper()
+    season, episode_start, _episode_end = _episode_identity(combined)
+    if season is None or episode_start is not None:
+        return False
+    if re.search(r"(?:COMPLETE|全\s*\d*\s*[集话話期]|合集|\bFIN\b)", combined):
+        return False
+    return True
+
+
 def _canonical_series_title(text: str) -> str:
     """Extract and normalize the release's series name before technical metadata."""
     markers = []
