@@ -128,6 +128,8 @@ class SettingsPayload(BaseModel):
     custom_qb_password: str = ""
     custom_qb_save_path: str = ""
     highest_resolution_dedup: bool = True
+    # 仅允许跨分辨率升级（如 1080P -> 4K），同分辨率不再洗版暂停；即使低分辨率已下完，更高分辨率仍可下载并保留旧完成版。
+    resolution_only_upgrade: bool = False
     avoid_dead_seeds: bool = True
     dead_seed_wait_minutes: int = Field(default=30, ge=1, le=10080)
     dead_seed_min_seeders: int = Field(default=1, ge=0, le=1000)

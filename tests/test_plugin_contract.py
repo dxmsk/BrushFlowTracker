@@ -1243,3 +1243,23 @@ def test_torrent_matches_title_handles_pt_subtitle_and_dot_names(plugin_module):
     # 不同分辨率不应误匹配
     qb_4k = "后会友期.I.Miss.You.S01.2026.2160p.MGTV.WEB-DL.H265.AAC-ADWeb"
     assert cls._torrent_matches_title(qb_4k, rss_title) is False
+
+
+def test_resolution_only_upgrade_skips_same_res_and_allows_4k_after_1080p_done(plugin_module):
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"highest_resolution_dedup": True, "resolution_only_upgrade": True})
+    ep_1080 = plugin_module.normalize_item({"title": "Show.S01E01.1080p.WEB-DL.x264-A", "size": 1_000_000_000, "enclosure": "u1"})
+    ep_1080_bigger = plugin_module.normalize_item({"title": "Show.S01E01.1080p.WEB-DL.H265-B", "size": 1_500_000_000, "enclosure": "u2"})
+    ep_4k = plugin_module.normalize_item({"title": "Show.S01E01.2160p.WEB-DL.H265-C", "size": 4_000_000_000, "enclosure": "u3"})
+    plugin._state["dedup_records"][ep_1080["media_key"]] = {
+        "title": ep_1080["title"],
+        "resolution": ep_1080["resolution"],
+        "resolution_rank": ep_1080["resolution_rank"],
+        "quality_rank": ep_1080["quality_rank"],
+        "size": ep_1080["size"],
+        "completed": True,
+    }
+    # 同分辨率即使更大也不洗版
+    assert plugin._site_dedup_allows("a", ep_1080_bigger) is False
+    # 即使 1080P 已完成，更高分辨率 4K 仍允许下载
+    assert plugin._site_dedup_allows("a", ep_4k) is True
