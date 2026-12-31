@@ -3,11 +3,12 @@
     "name": "刷流追新",
     "description": "一个 qBittorrent 统一管理多站点 RSS 追新、最高画质去重、免费期和自动删种。",
     "labels": "站点,RSS,下载管理,qBittorrent",
-    "version": "1.1.27",
+    "version": "1.1.28",
     "icon": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/seed.png",
     "author": "Codex",
     "level": 2,
     "history": {
+      "v1.1.28": "修复死种切换备用版本（_activate_dead_seed_fallback）原地将 pubdate/free_until 转为 datetime 对象写回 dead_seed_fallbacks 导致状态持久化持续报 TypeError: Object of type datetime is not JSON serializable 的 Bug，并在状态保存前增加 datetime 递归兜底序列化。",
       "v1.1.27": "极速追新优化：run_rss 改为先加新种抢首发再做存量去重，收紧单站 RSS 超时等待避免慢站拖死整批；将新种未起速重新汇报接入每次 RSS 周期并在延迟确认 hash 时自动补做强制开始与汇报；同批多新种批量提交减少串行 sleep；新增 resolution_only_upgrade（仅跨分辨率升级、同分辨率不洗版暂停，低分辨率已下完时高分辨率仍可下载并保留旧完成版）；已完成保留项日志降级避免刷屏。",
       "v1.1.26": "修复带年份中文前缀标题（如 乘风2026.Sisters.Who.Make.Waves.S07）被年份提前截断导致跨分辨率 media_key 失效的问题。",
       "v1.1.25": "修复 runtime_state 无限膨胀导致数据库卡顿与状态保存跳过：死种备用候选去掉冗长简介并增加 TTL/数量上限，去重记录与已失效托管任务自动清理；修复仅含季号（如 S01）无集号的同季不同集被误归并去重导致互相暂停或删种，保留入队时含副标题的精确 media_key；修复带分类前缀/中文副标题的 RSS 标题无法匹配 qB 种子名导致重复重试。",

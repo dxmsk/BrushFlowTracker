@@ -1263,3 +1263,68 @@ def test_resolution_only_upgrade_skips_same_res_and_allows_4k_after_1080p_done(p
     assert plugin._site_dedup_allows("a", ep_1080_bigger) is False
     # 即使 1080P 已完成，更高分辨率 4K 仍允许下载
     assert plugin._site_dedup_allows("a", ep_4k) is True
+
+
+def test_activate_dead_seed_fallback_keeps_state_json_serializable(plugin_module):
+    import json
+    from datetime import datetime, timezone
+
+    plugin = plugin_module.BrushFlowTracker()
+    plugin.init_plugin({"highest_resolution_dedup": True, "avoid_dead_seeds": True})
+    key = "show:s01e01"
+    plugin._state["dead_seed_fallbacks"][key] = [
+        {
+            "site": {"id": "s1", "name": "SiteA"},
+            "rule": {"id": "r1", "name": "RuleA"},
+            "item": {
+                "title": "Show.S01E01.2160p.WEB-DL.H265-A",
+                "enclosure": "https://example.com/1.torrent",
+                "size": 4_000_000_000,
+                "resolution": "4K",
+                "resolution_rank": 400,
+                "quality_rank": 100,
+                "media_key": key,
+                "promotion": "free",
+                "promotion_known": True,
+                "seeders": 10,
+                "pubdate": "2026-12-31T10:00:00+08:00",
+                "free_until": "2027-01-01T10:00:00+08:00",
+            },
+            "url_key": "u1",
+            "saved_at": "2026-12-31T10:01:00+08:00",
+        },
+        {
+            "site": {"id": "s2", "name": "SiteB"},
+            "rule": {"id": "r2", "name": "RuleB"},
+            "item": {
+                "title": "Show.S01E01.1080p.WEB-DL.H264-B",
+                "enclosure": "https://example.com/2.torrent",
+                "size": 1_500_000_000,
+                "resolution": "1080P",
+                "resolution_rank": 200,
+                "quality_rank": 50,
+                "media_key": key,
+                "promotion": "free",
+                "promotion_known": True,
+                "seeders": 5,
+                "pubdate": "2026-12-31T10:00:00+08:00",
+                "free_until": "2027-01-01T10:00:00+08:00",
+            },
+            "url_key": "u2",
+            "saved_at": "2026-12-31T10:01:00+08:00",
+        },
+    ]
+    plugin._add_item = lambda site, rule, item, service: True
+    assert plugin._activate_dead_seed_fallback(object(), {"media_key": key}) is True
+    # Remaining fallback row must remain pure JSON-serializable strings (no raw datetime)
+    remaining = plugin._state["dead_seed_fallbacks"][key]
+    assert len(remaining) == 1
+    assert isinstance(remaining[0]["item"]["pubdate"], str)
+    assert isinstance(remaining[0]["item"]["free_until"], str)
+    json.dumps(plugin._state)
+    # Even if a raw datetime somehow enters state, _save_state sanitizes it before saving
+    plugin._state["dead_seed_fallbacks"][key][0]["item"]["pubdate"] = datetime.now(timezone.utc)
+    saved = {}
+    plugin.save_data = lambda k, v: saved.setdefault(k, json.dumps(v))
+    plugin._save_state()
+    assert plugin.STATE_KEY in saved

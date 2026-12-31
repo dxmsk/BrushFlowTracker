@@ -122,7 +122,7 @@ class BrushFlowTracker(_PluginBase):
     plugin_name = "刷流追新"
     plugin_desc = "多站点 RSS 选种、最高画质去重、免费期监控与顺序删种"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/seed.png"
-    plugin_version = "1.1.27"
+    plugin_version = "1.1.28"
     plugin_author = "Codex"
     author_url = "https://github.com/openai"
     plugin_config_prefix = "brushflowtracker_"
@@ -897,27 +897,27 @@ class BrushFlowTracker(_PluginBase):
         if not rows:
             self._state["dead_seed_fallbacks"].pop(key, None)
             return False
-        for row in rows:
-            row["item"] = normalize_item(row["item"], datetime.now().astimezone())
-        chosen = max(rows, key=lambda row: self._selection_preference(row["item"]))
-        remaining = [row for row in rows if row is not chosen]
+        now = datetime.now().astimezone()
+        normalized_pairs = [(row, normalize_item(row["item"], now)) for row in rows]
+        chosen_row, chosen_item = max(normalized_pairs, key=lambda pair: self._selection_preference(pair[1]))
+        remaining = [row for row in rows if row is not chosen_row]
         if remaining:
             self._state["dead_seed_fallbacks"][key] = remaining
         else:
             self._state["dead_seed_fallbacks"].pop(key, None)
-        if not self._add_item(chosen["site"], chosen["rule"], chosen["item"], service):
-            logger.warning(f"刷流追新死种备用版本添加失败：{chosen['item'].get('title')}")
+        if not self._add_item(chosen_row["site"], chosen_row["rule"], chosen_item, service):
+            logger.warning(f"刷流追新死种备用版本添加失败：{chosen_item.get('title')}")
             return False
-        self._state["processed_urls"][chosen["url_key"]] = isoformat(datetime.now().astimezone())
+        self._state["processed_urls"][chosen_row["url_key"]] = isoformat(datetime.now().astimezone())
         self._state["dedup_records"][key] = {
-            "title": chosen["item"]["title"],
-            "resolution": chosen["item"]["resolution"],
-            "resolution_rank": chosen["item"]["resolution_rank"],
-            "quality_rank": chosen["item"]["quality_rank"],
-            "size": chosen["item"].get("size") or 0,
+            "title": chosen_item["title"],
+            "resolution": chosen_item["resolution"],
+            "resolution_rank": chosen_item["resolution_rank"],
+            "quality_rank": chosen_item["quality_rank"],
+            "size": chosen_item.get("size") or 0,
             "updated_at": isoformat(datetime.now().astimezone()),
         }
-        logger.info(f"刷流追新死种切换备用版本：{chosen['item'].get('title')}")
+        logger.info(f"刷流追新死种切换备用版本：{chosen_item.get('title')}")
         return True
 
     def _managed_item(self, record: Dict[str, Any], torrent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -2182,8 +2182,20 @@ class BrushFlowTracker(_PluginBase):
                 saved_at = parse_datetime(row.get("saved_at"), now)
                 if saved_at and saved_at < fb_cutoff:
                     continue
-                if isinstance(row.get("item"), dict) and "description" in row["item"]:
-                    row = {**row, "item": {k: v for k, v in row["item"].items() if k != "description"}}
+                if isinstance(row.get("item"), dict):
+                    item_dict = row["item"]
+                    needs_clean = (
+                        "description" in item_dict
+                        or isinstance(item_dict.get("pubdate"), datetime)
+                        or isinstance(item_dict.get("free_until"), datetime)
+                    )
+                    if needs_clean:
+                        cleaned_item = {k: v for k, v in item_dict.items() if k != "description"}
+                        if isinstance(cleaned_item.get("pubdate"), datetime):
+                            cleaned_item["pubdate"] = isoformat(cleaned_item["pubdate"])
+                        if isinstance(cleaned_item.get("free_until"), datetime):
+                            cleaned_item["free_until"] = isoformat(cleaned_item["free_until"])
+                        row = {**row, "item": cleaned_item}
                 kept.append(row)
                 if saved_at and (newest is None or saved_at > newest):
                     newest = saved_at
@@ -2203,8 +2215,25 @@ class BrushFlowTracker(_PluginBase):
         pruned_dedup.sort(key=lambda entry: entry[0], reverse=True)
         self._state["dedup_records"] = {key: rec for _ts, key, rec in pruned_dedup[:5000]}
 
+    @classmethod
+    def _sanitize_json_state(cls, value: Any) -> Any:
+        if isinstance(value, datetime):
+            return isoformat(value)
+        if isinstance(value, dict):
+            for k, v in list(value.items()):
+                if isinstance(v, (datetime, dict, list)):
+                    value[k] = cls._sanitize_json_state(v)
+            return value
+        if isinstance(value, list):
+            for idx, v in enumerate(value):
+                if isinstance(v, (datetime, dict, list)):
+                    value[idx] = cls._sanitize_json_state(v)
+            return value
+        return value
+
     def _save_state(self) -> None:
         self._prune_state()
+        self._sanitize_json_state(self._state)
         self.save_data(self.STATE_KEY, self._state)
 
     @staticmethod
